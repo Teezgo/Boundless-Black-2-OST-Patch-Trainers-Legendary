@@ -94,7 +94,7 @@ body.multi>main{padding-top:2px}
 <a id="newPage" href="#multilingue"><b>02</b><span><strong>Multilingue</strong>Détection automatique</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 12 4 4 10-10"/></svg></a>
 </nav></div>
 <article id="multiApp" hidden aria-labelledby="multiTitle">
-<header><p class="eyebrow">Boundless Black 2 &nbsp; / &nbsp; OST + PWT</p>
+<header><p class="eyebrow">Boundless Black 2 &nbsp; / &nbsp; OST + PWT · Révision 2</p>
 <h1 id="multiTitle">Patch multilingue</h1>
 <p class="subtitle">Garde la langue de ta ROM et retrouve les musiques du 22/12 en combat et au PWT. Le patch reconnaît la structure du jeu, quelle que soit la langue des textes.</p>
 <svg focusable="false" aria-hidden="true" viewBox="0 0 164 124" class="world" fill="none">
@@ -121,7 +121,7 @@ body.multi>main{padding-top:2px}
 <details id="detailsMulti" hidden><summary>Journal de vérification</summary><pre id="auditMulti"></pre><button class="secondary" id="journalMulti" type="button">Enregistrer le journal</button></details>
 </section>
 <details><summary>Quelles traductions sont compatibles ?</summary>
-<p>Les textes peuvent être en japonais, espagnol, italien ou dans toute autre langue. Aucune langue n’est exclue. Les éditions testées sont les versions françaises et anglaises 1.0.9, 1.0.10 et 1.1.0, ainsi que l’italienne 1.0.9.</p>
+<p>Les textes peuvent être en japonais, espagnol, italien ou dans toute autre langue. Aucune langue n’est exclue. Les éditions testées sont les versions françaises et anglaises 1.0.9, 1.0.10 et 1.1.0, l’italienne 1.0.9 et l’espagnole 1.1.0.</p>
 <p>Une traduction doit conserver des routines de combat, une banque audio et un ordre des participants au PWT compatibles. Si un contrôle échoue, le patch s’arrête et le journal indique pourquoi. Les contrôles ne couvrent pas tous les combats en jeu.</p></details>
 <details><summary>Reprendre ma sauvegarde sur émulateur</summary>
 <p>Sauvegarde dans le jeu et garde l’original de ton fichier .sav. Donne à une copie le même nom que la nouvelle ROM, en gardant l’extension .sav. Démarre la ROM puis sélectionne « Continuer ». Évite de recharger un ancien état instantané.</p></details>
@@ -534,6 +534,81 @@ async function makeBank(a,bank,songs,payload){
  dst.verify(songs)
  return out
 }
+// Plusieurs traductions rangent certains modules exécutables entre les archives.
+// On garde tous les modules à leur adresse et on isole la plage de l'archive son.
+async function checkModules(file,h,fat,rootID){
+ const offset=u32(h,80),size=u32(h,84)
+ const error='La table des modules ARM9 est incomplète ou incohérente. Création annulée.'
+ check(size>0&&size%32===0&&size<=32*rootID,error)
+ const table=await read(file,offset,size),seen=new Set()
+ for(let p=0;p<size;p+=32){
+  const id=u32(table,p+24),attr=u32(table,p+28)
+  const n=attr&0x1000000?attr&0xffffff:u32(table,p+8)
+  check(id<rootID&&!seen.has(id)&&n>0&&n<=u32(fat,id*8+4)-u32(fat,id*8),error)
+  seen.add(id)
+ }
+}
+function validateRanges(ranges,size){
+ const all=ranges.slice().sort((x,y)=>x[0]-y[0])
+ let end=0
+ for(const [a,b] of all){
+  check(a>=end&&a<b&&b<=size,'Deux zones du jeu se chevauchent ou dépassent de la ROM. Création annulée.')
+  end=b
+ }
+}
+function layoutPinned(file,h,fat,items,audio,fixed){
+ // Conserver les limites d'origine de la carte. Même les zones remplies
+ // de 0xff après la fin des données DS sont exclues de l'allocation.
+ const limit=u32(h,128),first=items[0].a
+ const ranges=[]
+ let begin=first
+ function gap(end){
+  const upper=Math.floor(Math.min(limit,end)/512)*512
+  if(upper>begin)ranges.push({lo:begin,hi:upper})
+ }
+ for(const [a,b] of fixed.slice().sort((x,y)=>x[0]-y[0])){
+  if(b<=first||a>=limit)continue
+  gap(a);begin=align(b)
+ }
+ gap(limit)
+ const bins=ranges.map(({lo,hi})=>({lo,hi,left:hi-lo,files:[]}))
+ const origin=new Map()
+ for(const f of items){
+  const bin=bins.find(r=>r.lo<=f.a&&f.b<=r.hi)
+  check(bin,'Archive à cheval sur une zone réservée. Création annulée.')
+  origin.set(f,bin)
+  bin.files.push(f);bin.left-=f.space
+ }
+ // Les archives gardent leur plage lorsque la place le permet. Sinon déplacer
+ // d'abord une seule archive suffisante, ou plusieurs par taille décroissante.
+ for(const bin of bins){
+  while(bin.left<0){
+   let choice=null
+   for(const f of bin.files){
+    if(f===audio)continue
+    for(const to of bins){
+     if(to===bin||to.left<f.space)continue
+     const score=f.space>=-bin.left ? f.space : 2*file.size-f.space
+     if(!choice||score<choice.score||(score===choice.score&&to.left<choice.to.left))choice={f,to,score}
+    }
+   }
+   check(choice,'Espace libre insuffisant entre les modules du jeu. Aucune ROM créée.')
+   const {f,to}=choice
+   bin.files.splice(bin.files.indexOf(f),1);bin.left+=f.space
+   to.files.push(f);to.left-=f.space
+  }
+ }
+ for(const bin of bins){
+  let p=bin.hi
+  for(let i=bin.files.length-1;i>=0;i--){
+   const f=bin.files[i]
+   f.dest=origin.get(f)===bin?Math.min(f.a,p-f.space):p-f.space
+   p=f.dest
+   check(p>=bin.lo&&p%512===0,'Placement non aligné ou hors limites.')
+   put32(fat,8*f.id,p);put32(fat,8*f.id+4,p+f.len)
+  }
+ }
+}
 function layout(h,fat,items,arm,armSize,cap){
  const first=items[0].a
  const origLimit=u32(h,128),before=arm<first
@@ -571,27 +646,36 @@ async function universal(file,display=()=>{}){
  await notify(9,'Identification des routines de combat indépendamment de la langue…')
  const core=await modifyCore(armData,cfg.cores),version=core.recipe.version,bank=cfg.banks[core.recipe.base]
  check(core.compressed.length<=armSize,'Le moteur recompressé dépasse l’espace de ce fichier.')
- const reserved=[[0,4096],[arm,arm+armSize],[fatStart,fatStart+fatSize],[v(64),v(64)+v(68)],[v(104),v(104)+0x840]]
+ const reserved=[[0,Math.max(4096,v(132))],[arm,arm+armSize],[fatStart,fatStart+fatSize],[v(64),v(64)+v(68)],[v(104),v(104)+0x840]]
  for(const k of [48,80,88]){const n=v(k===48?60:k+4);if(n)reserved.push([v(k),v(k)+n])}
- const items=[],empty=[]
+ const items=[]
  for(let id=0;id<fatSize/8;id++){
   const a=u32(fat,id*8),b=u32(fat,id*8+4)
   check(a<=b&&b<=file.size,'La table de fichiers pointe hors de la ROM.')
-  if(a===b){empty.push(id);continue}
+  if(a===b)continue
   if(id<rootID)reserved.push([a,b])
   else items.push({id,a,b,len:b-a})
  }
  items.sort((x,y)=>x.a-y.a)
  check(items.length>100,bad)
  const first=items[0].a,limit=v(128)
- check(first>=4096&&first%512===0&&limit>=items.at(-1).b,bad)
- for(const [a,b] of reserved)check(a<b&&b<=file.size&&(b<=first||a===arm),'Agencement système incompatible avec le déplacement des fichiers.')
- for(let i=0;i<items.length;i++){
-  const {a,b}=items[i]
-  check((!i||a>=items[i-1].b)&&(b<=arm||a>=arm+armSize),'Chevauchement détecté dans la ROM source.')
+ if(h[18]&2)for(const p of [0x1c0,0x1d0]){
+  if(v(p)&&v(p+12))check(v(p)>=limit&&v(p)+v(p+12)<=file.size,'La zone DS empiète sur le programme DSi. Création annulée.')
  }
+ check(first>=4096&&first%512===0&&limit>=items.at(-1).b,bad)
+ // Certaines éditions compactées ont une bannière DS courte alors que
+ // l'en-tête déclare toujours la taille de la bannière animée DSi.
+ const banner=reserved[4],bannerEnd=banner[0]+((h[18]&2)?v(0x208):0)
+ if(bannerEnd>banner[1]){
+  const end=banner[0]<first?Math.min(first,bannerEnd):bannerEnd
+  banner[1]=Math.max(banner[1],end)
+ }
+ validateRanges([...reserved,...items.map(f=>[f.a,f.b])],file.size)
+ await checkModules(file,h,fat,rootID)
+ const interleaved=reserved.some(([a,b])=>b>first&&a!==arm)
+ if(interleaved)await notify(15,'Modules système intercalés détectés. Leurs emplacements sont réservés.')
  let cap=limit
- if(arm<first){
+ if(!interleaved&&arm<first){
   const max=Math.min(file.size,v(0x1c0)||file.size,limit+40*1048576)
   if(max>limit){
    const space=await read(file,limit,max-limit)
@@ -612,7 +696,11 @@ async function universal(file,display=()=>{}){
  await notify(30,'PWT vérifié. 33 thèmes modifiés sur 215 participants.')
  audio.len=bank.bytes
  for(const f of items)f.space=align(f.len)
- layout(h,fat,items,arm,armSize,cap)
+ if(interleaved){
+  layoutPinned(file,h,fat,items,audio,reserved)
+  await notify(34,'Placement contrôlé. '+items.filter(f=>f.a!==f.dest).length+' archives déplacées. Tous les modules restent à leur adresse.')
+ }else layout(h,fat,items,arm,armSize,cap)
+ validateRanges([...reserved,...items.map(f=>[f.dest,f.dest+f.len])],file.size)
  put32(h,44,core.compressed.length);put16(h,350,crc16(h,350))
  await notify(37,'Assemblage des musiques à partir de ta ROM et des ressources du 22/12…')
  const music=await makeBank(await read(file,audio.a,audio.b-audio.a),bank,core.songs,await unpack64(resources))
@@ -637,11 +725,27 @@ async function universal(file,display=()=>{}){
  check(eq(expand(await read(out,arm,v(44))),core.body),'Échec de la relecture du moteur.')
  check(eq(await read(out,pwt.dest,tour.length),tour),'Échec de la relecture du tournoi.')
  check(await sha(await read(out,audio.dest,audio.len))===bank.hash,'Échec de la relecture des musiques.')
+ // Les modules intercalés ne figurent pas dans la liste des archives mobiles.
+ // Vérifier leur contenu ainsi que les adresses de tous les éléments du système.
+ check(eq(map.subarray(0,rootID*8),await read(file,fatStart,rootID*8)),'Références des modules système modifiées.')
+ for(const f of items){
+  check(u32(map,8*f.id)===f.dest&&u32(map,8*f.id+4)===f.dest+f.len,'Erreur de redirection du fichier '+f.id)
+ }
+ {
+  for(const [a,b] of reserved){
+   if(a===0||a===arm||a===fatStart)continue
+   for(let p=a;p<b;p+=4194304){
+    const len=Math.min(b-p,4194304)
+    const [src,dst]=await Promise.all([read(file,p,len),read(out,p,len)])
+    check(eq(src,dst),'Un module système a été altéré. Création annulée.')
+   }
+  }
+  await notify(83,'Modules système vérifiés à leurs emplacements d’origine.')
+ }
  // Tous les autres fichiers sont des tranches directes de l’original, relues et comparées par blocs.
  const order=items.filter(f=>f!==audio&&f!==pwt).sort((a,b)=>a.dest-b.dest)
  for(let i=0;i<order.length;i++){
   const f=order[i]
-  check(u32(map,8*f.id)===f.dest&&u32(map,8*f.id+4)===f.dest+f.len,'Erreur de redirection du fichier '+f.id)
   for(let j=0;j<f.len;j+=8388608){
    const n=Math.min(8388608,f.len-j)
    const [orig,copy]=await Promise.all([read(file,f.a+j,n),read(out,f.dest+j,n)])
@@ -649,7 +753,7 @@ async function universal(file,display=()=>{}){
   }
   if(i===Math.floor(order.length/2))await notify(91,'Vérification des textes et des autres données de ta version…')
  }
- await notify(100,'ROM vérifiée. '+order.length+' autres fichiers conservés à l’identique.')
+ await notify(100,'ROM vérifiée. '+(fatSize/8-2)+' autres fichiers conservés à l’identique.')
  return {out,version}
 }
 
